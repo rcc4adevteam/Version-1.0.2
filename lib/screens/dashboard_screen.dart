@@ -5,6 +5,7 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:flutter_background_service/flutter_background_service.dart';
 import '../services/location_service.dart';
 import '../services/device_service.dart';
 import '../services/api_service.dart';
@@ -1199,38 +1200,97 @@ class _DashboardScreenState extends State<DashboardScreen> with ResponsiveStateM
     if (confirmed != true) return;
 
     await _executeCancellableAction('Logging out...', () async {
-      // CRITICAL: Stop background service IMMEDIATELY to prevent race condition
-      try {
-        await stopBackgroundServiceSafely();
-        print("Dashboard: Background service stop requested immediately");
-      } catch (e) {
-        print("Dashboard: Error stopping background service: $e");
-      }
+      // ENHANCED LOGOUT: Force stop background service 3 times to ensure termination
+      await _forceStopBackgroundService();
       
       // Clear credentials IMMEDIATELY to prevent old service from continuing
+      await _clearAllCredentials();
+      
+      // Add logout timestamp to prevent zombie services
+      await _setLogoutTimestamp();
+      
+      _watchdogService.stopWatchdog();
+      
+      // Try enhanced server logout with forceOffline
+      try {
+        await ApiService.logout(widget.token, widget.deploymentCode, forceOffline: true);
+        print("Dashboard: Enhanced server logout completed");
+      } catch (e) {
+        print("Dashboard: Server logout failed (non-critical): $e");
+      }
+      
+      // Wait 2 seconds to ensure service fully stops
+      await Future.delayed(const Duration(seconds: 2));
+      
+      // Final verification that background service is stopped
+      await _verifyBackgroundServiceStopped();
+    });
+  }
+
+  // ENHANCED: Force stop background service with multiple attempts
+  Future<void> _forceStopBackgroundService() async {
+    print("Dashboard: Starting aggressive background service termination...");
+    
+    for (int attempt = 1; attempt <= 3; attempt++) {
+      try {
+        await stopBackgroundServiceSafely();
+        print("Dashboard: Background service stop attempt #$attempt completed");
+        await Future.delayed(const Duration(milliseconds: 500));
+      } catch (e) {
+        print("Dashboard: Background service stop attempt #$attempt failed: $e");
+      }
+    }
+    
+    print("Dashboard: Aggressive background service termination completed");
+  }
+
+  // ENHANCED: Clear all credentials from all storage locations
+  Future<void> _clearAllCredentials() async {
+    try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.remove('deploymentCode');
-      await prefs.remove('token'); // Clear token to prevent duplication
+      await prefs.remove('token');
+      await prefs.setBool('isTokenLocked', false);
       
       // Also clear from SecureStorage
       final secureStorage = SecureStorageService();
       await secureStorage.clearToken();
       await secureStorage.clearDeploymentCode();
       
-      print("Dashboard: Credentials cleared immediately to stop old background service");
+      print("Dashboard: All credentials cleared from all storage locations");
+    } catch (e) {
+      print("Dashboard: Error clearing credentials: $e");
+    }
+  }
+
+  // ENHANCED: Set logout timestamp to prevent zombie services
+  Future<void> _setLogoutTimestamp() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setInt('logoutTimestamp', DateTime.now().millisecondsSinceEpoch);
+      print("Dashboard: Logout timestamp set to prevent zombie services");
+    } catch (e) {
+      print("Dashboard: Error setting logout timestamp: $e");
+    }
+  }
+
+  // ENHANCED: Verify background service is actually stopped
+  Future<void> _verifyBackgroundServiceStopped() async {
+    try {
+      final service = FlutterBackgroundService();
+      final isRunning = await service.isRunning();
       
-      _watchdogService.stopWatchdog();
-      
-      // Try server logout (may fail with slow connection, but that's OK)
-      try {
-        await ApiService.logout(widget.token, widget.deploymentCode);
-        print("Dashboard: Server logout completed");
-      } catch (e) {
-        print("Dashboard: Server logout failed (non-critical): $e");
+      if (isRunning) {
+        print("Dashboard: WARNING - Background service still running after logout attempts");
+        // Force stop one more time
+        service.invoke('stopService');
+        await Future.delayed(const Duration(milliseconds: 1000));
+      } else {
+        print("Dashboard: Background service successfully stopped");
       }
-      
-      await Future.delayed(const Duration(milliseconds: 500));
-    });
+    } catch (e) {
+      print("Dashboard: Error verifying background service stop: $e");
+    }
   }
 
   Future<void> _executeCancellableAction(String title, Future<void> Function() action) async {

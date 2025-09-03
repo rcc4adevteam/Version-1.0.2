@@ -31,7 +31,7 @@ class ApiService {
     }
   }
 
-  static Future<ApiResponse> logout(String token, String deploymentCode) async {
+  static Future<ApiResponse> logout(String token, String deploymentCode, {bool forceOffline = false}) async {
     final url = Uri.parse('${AppConstants.baseUrl}setUnit');
     final headers = {
       'Content-Type': 'application/json',
@@ -41,6 +41,8 @@ class ApiService {
       'deploymentCode': deploymentCode,
       'action': 'logout',
       'timestamp': DateTime.now().toIso8601String(),
+      'forceOffline': forceOffline, // ENHANCED: Force server to immediately mark as offline
+      'deviceInfo': await _getDeviceInfo(),
     });
 
     try {

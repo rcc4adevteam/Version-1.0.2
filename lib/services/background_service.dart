@@ -40,6 +40,8 @@ Timer? _connectivityPollingTimer;
 String? _initialToken; // Guard: credentials snapshot when service starts
 String? _initialDeploymentCode; // Guard: credentials snapshot when service starts
 ServiceInstance? _serviceInstance; // Reference to current background service
+DateTime? _lastLogoutTimestamp; // Track logout timestamps to prevent zombie services
+Timer? _credentialMonitoringTimer; // Aggressive credential monitoring timer
 
 Future<void> initializeService() async {
   final service = FlutterBackgroundService();
@@ -386,12 +388,18 @@ void onStart(ServiceInstance service) async {
     final prefs = await SharedPreferences.getInstance();
     _initialToken = prefs.getString('token');
     _initialDeploymentCode = prefs.getString('deploymentCode');
+    _lastLogoutTimestamp = DateTime.fromMillisecondsSinceEpoch(
+      prefs.getInt('logoutTimestamp') ?? 0
+    );
     print('BackgroundService: Captured initial credentials (token: ' 
       + (_initialToken == null ? 'null' : 'set') + ', deploymentCode: ' 
       + (_initialDeploymentCode ?? 'null') + ')');
   } catch (e) {
     print('BackgroundService: Failed to capture initial credentials: $e');
   }
+
+  // ENHANCED: Start aggressive credential monitoring every 5 seconds
+  _startAggressiveCredentialMonitoring();
   
   // Initialize TimerCoordinator
   await _timerCoordinator.initialize();
@@ -441,6 +449,10 @@ void onStart(ServiceInstance service) async {
     // Clean up connectivity polling timer
     _connectivityPollingTimer?.cancel();
     _connectivityPollingTimer = null;
+    
+    // Clean up credential monitoring timer
+    _credentialMonitoringTimer?.cancel();
+    _credentialMonitoringTimer = null;
     
     // Clean up connectivity monitoring
     await _cleanupConnectivityMonitoring();
@@ -512,9 +524,64 @@ Future<void> _cleanupConnectivityMonitoring() async {
     _connectivityPollingTimer?.cancel();
     _connectivityPollingTimer = null;
     
+    // Cancel credential monitoring timer
+    _credentialMonitoringTimer?.cancel();
+    _credentialMonitoringTimer = null;
+    
     print('BackgroundService: Connectivity monitoring cleaned up');
   } catch (e) {
     print('BackgroundService: Error cleaning up connectivity monitoring: $e');
+  }
+}
+
+// ENHANCED: Start aggressive credential monitoring every 5 seconds
+void _startAggressiveCredentialMonitoring() {
+  print('BackgroundService: Starting aggressive credential monitoring (every 5 seconds)...');
+  
+  _credentialMonitoringTimer?.cancel();
+  _credentialMonitoringTimer = Timer.periodic(const Duration(seconds: 5), (timer) {
+    _checkCredentialsAndLogoutTimestamp();
+  });
+}
+
+// ENHANCED: Check credentials and logout timestamp to prevent zombie services
+Future<void> _checkCredentialsAndLogoutTimestamp() async {
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    final currentToken = prefs.getString('token');
+    final currentDeploymentCode = prefs.getString('deploymentCode');
+    final currentLogoutTimestamp = prefs.getInt('logoutTimestamp');
+    
+    // Check if credentials have changed
+    if ((_initialToken != null && currentToken != _initialToken) ||
+        (_initialDeploymentCode != null && currentDeploymentCode != _initialDeploymentCode)) {
+      print('BackgroundService: 🚨 CREDENTIALS CHANGED - Stopping old background instance');
+      _timerCoordinator.dispose();
+      _serviceInstance?.stopSelf();
+      return;
+    }
+    
+    // Check if logout timestamp has changed (indicating a logout occurred)
+    if (currentLogoutTimestamp != null && 
+        _lastLogoutTimestamp != null &&
+        currentLogoutTimestamp > _lastLogoutTimestamp!.millisecondsSinceEpoch) {
+      print('BackgroundService: 🚨 LOGOUT DETECTED - Stopping background instance');
+      _timerCoordinator.dispose();
+      _serviceInstance?.stopSelf();
+      return;
+    }
+    
+    // Check if credentials are completely cleared (logout occurred)
+    if (currentToken == null && currentDeploymentCode == null) {
+      print('BackgroundService: 🚨 CREDENTIALS CLEARED - Stopping background instance');
+      _timerCoordinator.dispose();
+      _serviceInstance?.stopSelf();
+      return;
+    }
+    
+    print('BackgroundService: Credential check passed - service continues');
+  } catch (e) {
+    print('BackgroundService: Error in credential monitoring: $e');
   }
 }
 
