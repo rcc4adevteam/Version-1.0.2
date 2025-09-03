@@ -120,19 +120,20 @@ class AuthenticationService {
     print('AuthenticationService: Session set - Token: ${token.substring(0, 8)}..., Offline: $offlineMode');
   }
   
-  // Clear invalid session (keep token persistent as requested)
+  // Clear invalid session - FIXED to prevent deployment code duplication
   Future<void> _clearInvalidSession() async {
     try {
-      // Do NOT clear token; only clear deployment code to require relogin with code
+      // FIXED: Clear both token and deployment code to prevent duplication
+      await _secureStorage.clearToken();
       await _secureStorage.clearDeploymentCode();
       
-      // Keep token cached
-      // _currentToken persists; clear only in-memory deployment code and flags
+      // Clear in-memory session data
+      _currentToken = null;
       _currentDeploymentCode = null;
       _isAuthenticated = false;
       _isOfflineMode = false;
       
-      print('AuthenticationService: Invalid session cleared (token preserved)');
+      print('AuthenticationService: Invalid session cleared (token and deployment code cleared)');
     } catch (e) {
       print('AuthenticationService: Error clearing invalid session: $e');
     }
@@ -186,7 +187,7 @@ class AuthenticationService {
     }
   }
   
-  // Logout user
+  // Logout user - FIXED to prevent deployment code duplication
   Future<void> logout() async {
     try {
       print('AuthenticationService: Logging out...');
@@ -203,10 +204,17 @@ class AuthenticationService {
         }
       }
       
-      // Clear local session
-      await _clearInvalidSession();
+      // FIXED: Clear both token and deployment code to prevent duplication
+      await _secureStorage.clearToken();
+      await _secureStorage.clearDeploymentCode();
       
-      print('AuthenticationService: Logout completed');
+      // Clear in-memory session data
+      _currentToken = null;
+      _currentDeploymentCode = null;
+      _isAuthenticated = false;
+      _isOfflineMode = false;
+      
+      print('AuthenticationService: Logout completed - all credentials cleared');
     } catch (e) {
       print('AuthenticationService: Error during logout: $e');
     }

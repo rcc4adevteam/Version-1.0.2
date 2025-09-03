@@ -91,7 +91,7 @@ class AppThemes {
 // UPDATED: Optimized settings for movement-based updates
 class AppSettings {
   // Movement-based adaptive intervals
-  static const Duration fastMovingInterval = Duration(seconds: 5);     // >28 km/h
+  static const Duration fastMovingInterval = Duration(seconds: 5);     // >10 km/h
   static const Duration movingInterval = Duration(seconds: 15);        // >7 km/h
   static const Duration slowMovingInterval = Duration(seconds: 30);    // >3.6 km/h
   static const Duration stationaryInterval = Duration(minutes: 2);     // Stationary, good battery

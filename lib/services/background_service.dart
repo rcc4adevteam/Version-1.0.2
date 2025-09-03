@@ -10,6 +10,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import 'package:battery_plus/battery_plus.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'api_service.dart';
+import 'timer_coordinator.dart';
 import '../utils/constants.dart'; // UPDATED: Added import for signal status constants
 
 const notificationChannelId = 'pnp_location_service';
@@ -22,53 +23,8 @@ const aggressiveDisconnectionId = 995;
 const emergencyAlertId = 994;
 const sessionTerminatedId = 893;
 
-// FIXED: Global timer management with proper cleanup
-class _BackgroundServiceTimers {
-  static Timer? _heartbeatTimer;
-  static Timer? _offlineNotificationTimer;
-  static Timer? _aggressiveConnectivityTimer;
-  static Timer? _emergencyAlertTimer;
-  static Timer? _sessionMonitoringTimer;
-  static Timer? _mainLocationTimer;
-  static Timer? _locationServiceTimer;
-  static Timer? _emergencyUpdateTimer; // Removed usage after feature removal
-  
-  // FIXED: Cleanup all timers
-  static void cleanupAllTimers() {
-    print('BackgroundService: Cleaning up all timers...');
-    
-    _heartbeatTimer?.cancel();
-    _offlineNotificationTimer?.cancel();
-    _aggressiveConnectivityTimer?.cancel();
-    _emergencyAlertTimer?.cancel();
-    _sessionMonitoringTimer?.cancel();
-    _mainLocationTimer?.cancel();
-    _locationServiceTimer?.cancel();
-    _emergencyUpdateTimer?.cancel();
-    
-    // Reset all timer references to null
-    _heartbeatTimer = null;
-    _offlineNotificationTimer = null;
-    _aggressiveConnectivityTimer = null;
-    _emergencyAlertTimer = null;
-    _sessionMonitoringTimer = null;
-    _mainLocationTimer = null;
-    _locationServiceTimer = null;
-    _emergencyUpdateTimer = null;
-    
-    print('BackgroundService: All timers cleaned up successfully');
-  }
-  
-  // FIXED: Safe timer creation with cleanup
-  static Timer createPeriodicTimer(Duration duration, void Function(Timer) callback) {
-    return Timer.periodic(duration, callback);
-  }
-  
-  // FIXED: Safe timer creation for one-time use
-  static Timer createTimer(Duration duration, void Function() callback) {
-    return Timer(duration, callback);
-  }
-}
+// TimerCoordinator instance for background service
+final _timerCoordinator = TimerCoordinator();
 
 final _notifications = FlutterLocalNotificationsPlugin();
 bool _isOnline = true;
@@ -79,6 +35,11 @@ DateTime? _serviceStartTime;
 bool _sessionActive = true;
 DateTime? _lastSessionCheck;
 StreamSubscription<ConnectivityResult>? _connectivitySubscription;
+Timer? _offlineNotificationTimer;
+Timer? _connectivityPollingTimer;
+String? _initialToken; // Guard: credentials snapshot when service starts
+String? _initialDeploymentCode; // Guard: credentials snapshot when service starts
+ServiceInstance? _serviceInstance; // Reference to current background service
 
 Future<void> initializeService() async {
   final service = FlutterBackgroundService();
@@ -373,7 +334,7 @@ Future<void> _showConnectionRestoredNotification() async {
   );
   
   // Auto-dismiss after 3 seconds
-  _BackgroundServiceTimers.createTimer(const Duration(seconds: 3), () {
+  Timer(const Duration(seconds: 3), () {
     _notifications.cancel(reconnectionNotificationId);
   });
 }
@@ -417,11 +378,23 @@ Future<void> _showHeartbeatNotification() async {
 void onStart(ServiceInstance service) async {
   DartPluginRegistrant.ensureInitialized();
   _serviceStartTime = DateTime.now();
+  _serviceInstance = service;
   
-  print('BackgroundService: Starting ENHANCED monitoring system with proper timer management...');
+  print('BackgroundService: Starting ENHANCED monitoring system with TimerCoordinator...');
+  // Snapshot credentials at service start to detect account/code switches
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    _initialToken = prefs.getString('token');
+    _initialDeploymentCode = prefs.getString('deploymentCode');
+    print('BackgroundService: Captured initial credentials (token: ' 
+      + (_initialToken == null ? 'null' : 'set') + ', deploymentCode: ' 
+      + (_initialDeploymentCode ?? 'null') + ')');
+  } catch (e) {
+    print('BackgroundService: Failed to capture initial credentials: $e');
+  }
   
-  // FIXED: Clean up any existing timers before starting new ones
-  _BackgroundServiceTimers.cleanupAllTimers();
+  // Initialize TimerCoordinator
+  await _timerCoordinator.initialize();
   
   // Force enable wake lock with maximum priority
   try {
@@ -431,44 +404,43 @@ void onStart(ServiceInstance service) async {
     print('BackgroundService: FAILED to enable enhanced wakelock: $e');
   }
 
-  // FIXED: Session monitoring timer with proper management
-  _BackgroundServiceTimers._sessionMonitoringTimer = _BackgroundServiceTimers.createPeriodicTimer(
-    const Duration(seconds: 5), 
-    (timer) async {
-      await _checkSessionStatus();
-    }
-  );
-  print('BackgroundService: Session monitoring timer started');
+  // Register TimerCoordinator callbacks
+  _timerCoordinator.onSessionCheck(() async {
+    await _checkSessionStatus();
+  });
+  print('BackgroundService: Session monitoring callback registered');
 
   // FIXED: Enhanced connectivity monitoring with proper cleanup
   await _initializeConnectivityMonitoring();
 
-  // FIXED: Emergency monitoring timer
-  _BackgroundServiceTimers._emergencyAlertTimer = _BackgroundServiceTimers.createPeriodicTimer(
-    const Duration(minutes: 2), 
-    (timer) {
-      if (!_isOnline) {
-        _showEmergencyBackgroundAlert();
-      }
+  // Register emergency monitoring callback
+  _timerCoordinator.onWatchdog(() {
+    if (!_isOnline) {
+      _showEmergencyBackgroundAlert();
     }
-  );
-  print('BackgroundService: Emergency monitoring timer started');
+  });
+  print('BackgroundService: Emergency monitoring callback registered');
 
-  // FIXED: Enhanced heartbeat timer
-  _BackgroundServiceTimers._heartbeatTimer = _BackgroundServiceTimers.createPeriodicTimer(
-    const Duration(minutes: 5), 
-    (timer) {
-      _showHeartbeatNotification();
-    }
-  );
-  print('BackgroundService: Heartbeat timer started');
+  // Register heartbeat callback
+  _timerCoordinator.onHeartbeat(() {
+    _showHeartbeatNotification();
+  });
+  print('BackgroundService: Heartbeat callback registered');
 
   // FIXED: Handle service stop requests with proper cleanup
   service.on('stopService').listen((event) async {
     print('BackgroundService: Stop ENHANCED service requested - starting cleanup...');
     
-    // Stop all timers first
-    _BackgroundServiceTimers.cleanupAllTimers();
+    // Clean up TimerCoordinator
+    _timerCoordinator.dispose();
+    
+    // Clean up offline notification timer
+    _offlineNotificationTimer?.cancel();
+    _offlineNotificationTimer = null;
+    
+    // Clean up connectivity polling timer
+    _connectivityPollingTimer?.cancel();
+    _connectivityPollingTimer = null;
     
     // Clean up connectivity monitoring
     await _cleanupConnectivityMonitoring();
@@ -485,25 +457,17 @@ void onStart(ServiceInstance service) async {
     service.stopSelf();
   });
 
-  // FIXED: Main location tracking loop with proper timer management
-  _BackgroundServiceTimers._mainLocationTimer = _BackgroundServiceTimers.createPeriodicTimer(
-    const Duration(seconds: 15), 
-    (timer) async {
-      await _processLocationUpdate(service, timer);
-    }
-  );
-  print('BackgroundService: Main location tracking timer started');
+  // Register location update callback
+  _timerCoordinator.onLocationUpdate(() async {
+    await _processLocationUpdate(service);
+  });
+  print('BackgroundService: Location tracking callback registered');
 
-  // ENHANCED: Location service monitoring timer
-  _BackgroundServiceTimers._locationServiceTimer = _BackgroundServiceTimers.createPeriodicTimer(
-    const Duration(seconds: 10), 
-    (timer) async {
-      await _checkLocationServiceStatus();
-    }
-  );
-  print('BackgroundService: Location service monitoring timer started');
-
-  // Emergency update feature removed
+  // Register connectivity monitoring callback
+  _timerCoordinator.onConnectivity(() async {
+    await _checkLocationServiceStatus();
+  });
+  print('BackgroundService: Location service monitoring callback registered');
 }
 
 // FIXED: Initialize connectivity monitoring with proper cleanup
@@ -525,28 +489,9 @@ Future<void> _initializeConnectivityMonitoring() async {
       cancelOnError: false,
     );
     
-    // Layer 2: Aggressive polling timer
-    _BackgroundServiceTimers._aggressiveConnectivityTimer = _BackgroundServiceTimers.createPeriodicTimer(
-      const Duration(seconds: 3), 
-      (timer) async {
-        try {
-          final result = await Connectivity().checkConnectivity();
-          final isCurrentlyOnline = result != ConnectivityResult.none;
-          
-          if (_isOnline != isCurrentlyOnline) {
-            _handleConnectivityChange(result, 'Enhanced Polling');
-          }
-          
-          _lastConnectionCheck = DateTime.now();
-        } catch (e) {
-          print('BackgroundService: Enhanced connectivity check failed: $e');
-          // Assume offline if check fails
-          if (_isOnline) {
-            _handleConnectivityChange(ConnectivityResult.none, 'Check Failure');
-          }
-        }
-      }
-    );
+    // Layer 2: Disabled aggressive polling timer to prevent false notifications
+    // The system connectivity listener should be sufficient for most cases
+    print('BackgroundService: Skipping aggressive polling timer to prevent false notifications');
     
     print('BackgroundService: Connectivity monitoring initialized successfully');
   } catch (e) {
@@ -563,6 +508,10 @@ Future<void> _cleanupConnectivityMonitoring() async {
     await _connectivitySubscription?.cancel();
     _connectivitySubscription = null;
     
+    // Cancel connectivity polling timer
+    _connectivityPollingTimer?.cancel();
+    _connectivityPollingTimer = null;
+    
     print('BackgroundService: Connectivity monitoring cleaned up');
   } catch (e) {
     print('BackgroundService: Error cleaning up connectivity monitoring: $e');
@@ -577,6 +526,15 @@ Future<void> _checkSessionStatus() async {
     final prefs = await SharedPreferences.getInstance();
     final token = prefs.getString('token');
     final deploymentCode = prefs.getString('deploymentCode');
+
+    // Guard: stop this background instance if credentials switched
+    if ((_initialToken != null && token != _initialToken) ||
+        (_initialDeploymentCode != null && deploymentCode != _initialDeploymentCode)) {
+      print('BackgroundService: Credentials changed (token/code). Stopping old background instance.');
+      _timerCoordinator.dispose();
+      _serviceInstance?.stopSelf();
+      return;
+    }
 
     if (token == null || deploymentCode == null) {
       print('BackgroundService: No credentials for session check');
@@ -636,53 +594,57 @@ void _handleConnectivityChange(ConnectivityResult result, String source) {
   _isOnline = result != ConnectivityResult.none;
   
   print('BackgroundService: ENHANCED connectivity change via $source - $result (${_isOnline ? "online" : "offline"})');
+  print('BackgroundService: Previous state: ${wasOnline ? "online" : "offline"}, New state: ${_isOnline ? "online" : "offline"}');
+  
+  // Only process actual connectivity changes, not polling noise
+  if (_isOnline == wasOnline) {
+    print('BackgroundService: No actual connectivity change detected, ignoring');
+    return;
+  }
   
   if (!_isOnline && wasOnline) {
     // Connection lost - ENHANCED response
     _disconnectionCount++;
-    print('BackgroundService: ENHANCED CONNECTION LOST (#$_disconnectionCount)');
-    
-    // Cancel existing offline notification timer
-    _BackgroundServiceTimers._offlineNotificationTimer?.cancel();
+    print('BackgroundService: ENHANCED CONNECTION LOST (#$_disconnectionCount) - Starting notification timer');
     
     // IMMEDIATE enhanced notification
     _showAggressiveDisconnectionNotification();
     
-    // PERSISTENT notifications every 10 seconds
-    _BackgroundServiceTimers._offlineNotificationTimer = _BackgroundServiceTimers.createPeriodicTimer(
-      const Duration(seconds: 10), 
-      (timer) {
-        _showAggressiveDisconnectionNotification();
-      }
-    );
+    // PERSISTENT notifications every 10 seconds (simplified)
+    _offlineNotificationTimer?.cancel(); // Cancel any existing timer
+    _offlineNotificationTimer = Timer.periodic(const Duration(seconds: 10), (timer) {
+      print('BackgroundService: Periodic notification timer triggered - sending notification');
+      _showAggressiveDisconnectionNotification();
+    });
     
   } else if (_isOnline && !wasOnline) {
     // Connection restored - Cancel enhanced alerts
-    print('BackgroundService: ENHANCED connection restored');
+    print('BackgroundService: ENHANCED connection restored - Cancelling notification timer');
     
-    // Cancel offline notification timer
-    _BackgroundServiceTimers._offlineNotificationTimer?.cancel();
-    _BackgroundServiceTimers._offlineNotificationTimer = null;
+    // Cancel the persistent notification timer
+    _offlineNotificationTimer?.cancel();
+    _offlineNotificationTimer = null;
+    print('BackgroundService: Notification timer cancelled and set to null');
     
     if (_wasOfflineNotificationSent) {
       _notifications.cancel(aggressiveDisconnectionId);
       _notifications.cancel(emergencyAlertId);
       _showConnectionRestoredNotification();
       _wasOfflineNotificationSent = false;
+      print('BackgroundService: All notifications cancelled and flags reset');
     }
   }
 }
 
 // FIXED: Process location update with proper error handling
-Future<void> _processLocationUpdate(ServiceInstance service, Timer timer) async {
+Future<void> _processLocationUpdate(ServiceInstance service) async {
   try {
     // Check if session is still active before processing
     if (!_sessionActive) {
       print('BackgroundService: Session terminated, stopping location tracking');
-      timer.cancel();
       
       // Stop the service gracefully
-      _BackgroundServiceTimers.cleanupAllTimers();
+      _timerCoordinator.dispose();
       service.stopSelf();
       return;
     }
@@ -691,10 +653,18 @@ Future<void> _processLocationUpdate(ServiceInstance service, Timer timer) async 
     final token = prefs.getString('token');
     final deploymentCode = prefs.getString('deploymentCode');
 
+    // Guard: stop this background instance if credentials switched
+    if ((_initialToken != null && token != _initialToken) ||
+        (_initialDeploymentCode != null && deploymentCode != _initialDeploymentCode)) {
+      print('BackgroundService: Credentials changed (token/code). Stopping old background instance (location loop).');
+      _timerCoordinator.dispose();
+      service.stopSelf();
+      return;
+    }
+
     if (token == null || deploymentCode == null) {
       print('BackgroundService: No credentials found, stopping enhanced service');
-      timer.cancel();
-      _BackgroundServiceTimers.cleanupAllTimers();
+      _timerCoordinator.dispose();
       service.stopSelf();
       return;
     }

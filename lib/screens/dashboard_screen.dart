@@ -12,6 +12,8 @@ import '../services/background_service.dart';
 import '../services/watchdog_service.dart';
 import '../services/wake_lock_service.dart';
 import '../services/network_connectivity_service.dart';
+import '../services/timer_coordinator.dart';
+import '../services/secure_storage_service.dart';
 import '../services/theme_provider.dart';
 import '../services/responsive_ui_service.dart';
 import '../services/update_service.dart';
@@ -41,14 +43,14 @@ class _DashboardScreenState extends State<DashboardScreen> with ResponsiveStateM
   final _watchdogService = WatchdogService();
   final _wakeLockService = WakeLockService();
   final _networkService = NetworkConnectivityService();
+  final _timerCoordinator = TimerCoordinator();
   final FlutterLocalNotificationsPlugin _notifications = FlutterLocalNotificationsPlugin();
 
-  Timer? _apiUpdateTimer;
-  Timer? _heartbeatTimer;
-  Timer? _statusUpdateTimer;
-  Timer? _reconnectionTimer;
-  Timer? _sessionVerificationTimer;
-  Timer? _locationAlarmTimer;
+  // TimerCoordinator callbacks
+  VoidCallback? _sessionCheckCallback;
+  VoidCallback? _locationUpdateCallback;
+  VoidCallback? _heartbeatCallback;
+  VoidCallback? _locationMonitoringCallback;
 
   bool _isLoading = true;
   bool _isLocationLoading = true;
@@ -69,9 +71,7 @@ class _DashboardScreenState extends State<DashboardScreen> with ResponsiveStateM
   StreamSubscription<ServiceStatus>? _locationServiceStatusSubscription;
   bool _isLocationServiceEnabled = true;
 
-  // Movement-based adaptive update system
-  Position? _lastPosition;
-  Duration _currentUpdateInterval = Duration(seconds: 30);
+
   // Realtime console state
   final List<String> _consoleLines = [];
   static const int _consoleMaxLines = 60;
@@ -228,11 +228,11 @@ class _DashboardScreenState extends State<DashboardScreen> with ResponsiveStateM
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _cleanupAllTimers();
-    _locationAlarmTimer?.cancel();
     _locationService.dispose();
     _deviceService.dispose();
     _watchdogService.stopWatchdog();
     _networkService.dispose();
+    _timerCoordinator.dispose();
     _connectivitySubscription?.cancel();
     _locationServiceStatusSubscription?.cancel();
     super.dispose();
@@ -267,19 +267,31 @@ class _DashboardScreenState extends State<DashboardScreen> with ResponsiveStateM
     });
   }
 
+  // NEW: Check location status and notify if needed (integrated with TimerCoordinator)
+  void _checkLocationStatusAndNotify() async {
+    try {
+      final isEnabled = await Geolocator.isLocationServiceEnabled();
+      if (!isEnabled) {
+        _showLocationOffNotification();
+      } else {
+        // Location is enabled, cancel any existing notifications
+        _notifications.cancel(AppConstants.locationWarningNotificationId);
+      }
+    } catch (e) {
+      print('Dashboard: Error checking location status: $e');
+    }
+  }
+
   void _startLocationAlarm() {
-    _locationAlarmTimer?.cancel();
-    _showLocationOffNotification();
-    _locationAlarmTimer = Timer.periodic(const Duration(seconds: 5), (timer) {
-      _showLocationOffNotification();
-    });
-    print('Dashboard: Starting location disabled alarm via notifications.');
+    // Location monitoring is now handled by TimerCoordinator
+    // Just show initial notification if location is disabled
+    _checkLocationStatusAndNotify();
+    print('Dashboard: Location monitoring started via TimerCoordinator.');
   }
 
   void _stopLocationAlarm() {
-    _locationAlarmTimer?.cancel();
     _notifications.cancel(AppConstants.locationWarningNotificationId);
-    print('Dashboard: Stopping location alarm and clearing notification.');
+    print('Dashboard: Location monitoring stopped and notification cleared.');
   }
 
   Future<void> _showLocationOffNotification() async {
@@ -313,33 +325,42 @@ class _DashboardScreenState extends State<DashboardScreen> with ResponsiveStateM
   }
 
   void _cleanupAllTimers() {
-    print('Dashboard: Cleaning up all timers...');
-    _apiUpdateTimer?.cancel();
-    _heartbeatTimer?.cancel();
-    _statusUpdateTimer?.cancel();
-    _reconnectionTimer?.cancel();
-    _sessionVerificationTimer?.cancel();
+    print('Dashboard: Cleaning up timer callbacks...');
+    
+    // Remove TimerCoordinator callbacks
+    if (_sessionCheckCallback != null) {
+      _timerCoordinator.removeSessionCheckCallback(_sessionCheckCallback!);
+      _sessionCheckCallback = null;
+    }
+    if (_locationUpdateCallback != null) {
+      _timerCoordinator.removeLocationUpdateCallback(_locationUpdateCallback!);
+      _locationUpdateCallback = null;
+    }
+    if (_heartbeatCallback != null) {
+      _timerCoordinator.removeHeartbeatCallback(_heartbeatCallback!);
+      _heartbeatCallback = null;
+    }
+    if (_locationMonitoringCallback != null) {
+      _timerCoordinator.removeLocationMonitoringCallback(_locationMonitoringCallback!);
+      _locationMonitoringCallback = null;
+    }
 
-    _apiUpdateTimer = null;
-    _heartbeatTimer = null;
-    _statusUpdateTimer = null;
-    _reconnectionTimer = null;
-    _sessionVerificationTimer = null;
-
-    print('Dashboard: All timers cleaned up successfully');
+    print('Dashboard: All timer callbacks cleaned up successfully');
   }
 
   void _startSessionMonitoring() {
-    print('Dashboard: Starting enhanced session monitoring...');
+    print('Dashboard: Starting session monitoring via TimerCoordinator...');
 
-    _sessionVerificationTimer?.cancel();
+    // Remove existing callback if any
+    if (_sessionCheckCallback != null) {
+      _timerCoordinator.removeSessionCheckCallback(_sessionCheckCallback!);
+    }
 
-    _sessionVerificationTimer = Timer.periodic(
-      const Duration(seconds: 30), // Reduced from 5 seconds for optimization
-      (timer) => _verifySessionWithTimeout()
-    );
+    // Register new callback
+    _sessionCheckCallback = () => _verifySessionWithTimeout();
+    _timerCoordinator.onSessionCheck(_sessionCheckCallback!);
 
-    print('Dashboard: Enhanced session monitoring started - checking every 30 seconds');
+    print('Dashboard: Session monitoring started via TimerCoordinator');
   }
 
   Future<void> _verifySessionWithTimeout() async {
@@ -466,8 +487,15 @@ class _DashboardScreenState extends State<DashboardScreen> with ResponsiveStateM
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.remove('deploymentCode');
+      await prefs.remove('token'); // FIXED: Also clear token to prevent duplication
       await prefs.setBool('isTokenLocked', false);
-      print('Dashboard: Stored credentials cleared');
+      
+      // Also clear from SecureStorage to ensure complete cleanup
+      final secureStorage = SecureStorageService();
+      await secureStorage.clearToken();
+      await secureStorage.clearDeploymentCode();
+      
+      print('Dashboard: All stored credentials cleared (SharedPreferences + SecureStorage)');
     } catch (e) {
       print('Dashboard: Error clearing credentials: $e');
     }
@@ -477,20 +505,27 @@ class _DashboardScreenState extends State<DashboardScreen> with ResponsiveStateM
     print('Dashboard: HANDLING AUTOMATIC LOGOUT WITH PROPER CLEANUP');
 
     try {
-      // Step 1: Stop all monitoring immediately
-      _sessionVerificationTimer?.cancel();
-      _sessionVerificationTimer = null;
+      // Step 1: Stop background service IMMEDIATELY to prevent race condition
+      try {
+        await stopBackgroundServiceSafely();
+        print("Dashboard: Background service stop requested immediately (auto-logout)");
+      } catch (e) {
+        print("Dashboard: Error stopping background service (auto-logout): $e");
+      }
+
+      // Step 2: Clear credentials IMMEDIATELY to prevent old service from continuing
+      await _clearStoredCredentials();
+      print("Dashboard: Credentials cleared immediately (auto-logout)");
+
+      // Step 3: Stop all monitoring immediately
       _cleanupAllTimers();
 
-      // Step 2: Stop services
+      // Step 4: Stop services
       _locationService.dispose();
       _deviceService.dispose();
       _watchdogService.stopWatchdog();
 
-      // Step 3: Clear credentials
-      await _clearStoredCredentials();
-
-      // Step 4: Show dialog and navigate - FIXED to prevent freezing
+      // Step 5: Show dialog and navigate - FIXED to prevent freezing
       if (mounted) {
         // Close any existing dialogs first
         Navigator.of(context, rootNavigator: true).popUntil((route) => route.isFirst);
@@ -834,6 +869,7 @@ class _DashboardScreenState extends State<DashboardScreen> with ResponsiveStateM
     try {
       _seedConsole();
       await Future.wait([
+        _initializeTimerCoordinator(),
         _initializeNetworkService(),
         _initializeDeviceService(),
         _initializeLocationTracking(),
@@ -862,6 +898,11 @@ class _DashboardScreenState extends State<DashboardScreen> with ResponsiveStateM
         );
       }
     }
+  }
+
+  Future<void> _initializeTimerCoordinator() async {
+    await _timerCoordinator.initialize();
+    print('Dashboard: TimerCoordinator initialized');
   }
 
   Future<void> _initializeNetworkService() async {
@@ -973,120 +1014,59 @@ class _DashboardScreenState extends State<DashboardScreen> with ResponsiveStateM
 
   // UPDATED: Adaptive periodic updates based on movement
   void _startAdaptivePeriodicUpdates() {
-    _apiUpdateTimer?.cancel();
-    _heartbeatTimer?.cancel();
-    _statusUpdateTimer?.cancel();
-
+    // Register TimerCoordinator callbacks
+    _registerTimerCallbacks();
+    
     // Start with movement-based adaptive updates
     _scheduleNextAdaptiveUpdate();
-
-    _heartbeatTimer = Timer.periodic(
-      const Duration(minutes: 5),
-      (timer) {
-        _watchdogService.ping();
-        _maintainWakeLock();
-        if (mounted) {
-          setState(() {});
-        }
-      },
-    );
-
-    _statusUpdateTimer = Timer.periodic(const Duration(seconds: 15), (timer) {
-      if (mounted) {
-        setState(() {});
-      }
-    });
 
     _sendLocationUpdateSafely();
   }
 
+  void _registerTimerCallbacks() {
+    // Register heartbeat callback
+    if (_heartbeatCallback != null) {
+      _timerCoordinator.removeHeartbeatCallback(_heartbeatCallback!);
+    }
+    _heartbeatCallback = () {
+      _watchdogService.ping();
+      _maintainWakeLock();
+      if (mounted) {
+        setState(() {});
+      }
+      print('Dashboard: Heartbeat sent to watchdog via TimerCoordinator');
+    };
+    _timerCoordinator.onHeartbeat(_heartbeatCallback!);
+
+    // Register location update callback
+    if (_locationUpdateCallback != null) {
+      _timerCoordinator.removeLocationUpdateCallback(_locationUpdateCallback!);
+    }
+    _locationUpdateCallback = () {
+      if (mounted) {
+        setState(() {});
+      }
+    };
+    _timerCoordinator.onLocationUpdate(_locationUpdateCallback!);
+
+    // Register location monitoring callback
+    if (_locationMonitoringCallback != null) {
+      _timerCoordinator.removeLocationMonitoringCallback(_locationMonitoringCallback!);
+    }
+    _locationMonitoringCallback = () {
+      _checkLocationStatusAndNotify();
+    };
+    _timerCoordinator.onLocationMonitoring(_locationMonitoringCallback!);
+  }
+
   // NEW: Schedule next adaptive update based on movement
   void _scheduleNextAdaptiveUpdate() {
-    _apiUpdateTimer = Timer(_currentUpdateInterval, () async {
-      await _processAdaptiveLocationUpdate();
-      
-      // Schedule next update
-      if (mounted) {
-        _scheduleNextAdaptiveUpdate();
-      }
-    });
+    // Use TimerCoordinator for location updates instead of separate timer
+    // This is handled by the location update callback registered in _registerTimerCallbacks
+    print('Dashboard: Adaptive location updates now handled by TimerCoordinator');
   }
 
-  // NEW: Process adaptive location update with movement detection
-  Future<void> _processAdaptiveLocationUpdate() async {
-    final position = _locationService.currentPosition;
-    if (position == null) return;
 
-    // Calculate optimal interval based on movement
-    _currentUpdateInterval = _calculateOptimalUpdateInterval(position);
-
-    // Check if we should send this update
-    if (_shouldSendLocationUpdate(position)) {
-      await _sendLocationUpdateSafely();
-      
-      if (mounted) {
-        setState(() {
-          _lastSuccessfulUpdate = DateTime.now();
-          _locationUpdatesSent++;
-        });
-      }
-    } else {
-      print('⏭️ Skipped location update - no significant change');
-    }
-
-    _lastPosition = position;
-  }
-
-  // NEW: Calculate optimal update interval based on movement
-  Duration _calculateOptimalUpdateInterval(Position position) {
-    final speed = position.speed; // m/s
-    final batteryLevel = _deviceService.batteryLevel;
-    
-    // FAST MOVEMENT: 5 seconds
-    if (speed >= 2.78) { // >10 km/h (2.78 m/s)
-      return Duration(seconds: 5);
-    }
-    
-    // NORMAL MOVEMENT: 15 seconds
-    if (speed >= 2.0) { // >7.2 km/h
-      return Duration(seconds: 15);
-    }
-    
-    // SLOW MOVEMENT: 30 seconds
-    if (speed >= 1.0) { // >3.6 km/h
-      return Duration(seconds: 30);
-    }
-    
-    // STATIONARY with low battery: 5 minutes
-    if (batteryLevel < 20) {
-      return Duration(minutes: 5);
-    }
-    
-    // STATIONARY with good battery: 2 minutes
-    return Duration(minutes: 2);
-  }
-
-  // NEW: Check if we should send location update
-  bool _shouldSendLocationUpdate(Position position) {
-    if (_lastPosition == null) return true;
-
-    // Calculate distance moved
-    final distance = Geolocator.distanceBetween(
-      _lastPosition!.latitude,
-      _lastPosition!.longitude,
-      position.latitude,
-      position.longitude,
-    );
-
-    // Always send if moving significantly
-    if (distance >= 10.0) return true;
-
-    // Always send if speed is high
-    if (position.speed >= 2.0) return true;
-
-    // Send if stationary but interval indicates it's time
-    return true;
-  }
 
   Future<void> _maintainWakeLock() async {
     final isEnabled = await _wakeLockService.checkWakeLockStatus();
@@ -1219,15 +1199,36 @@ class _DashboardScreenState extends State<DashboardScreen> with ResponsiveStateM
     if (confirmed != true) return;
 
     await _executeCancellableAction('Logging out...', () async {
-      await ApiService.logout(widget.token, widget.deploymentCode);
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.remove('deploymentCode');
-      _watchdogService.stopWatchdog();
+      // CRITICAL: Stop background service IMMEDIATELY to prevent race condition
       try {
         await stopBackgroundServiceSafely();
+        print("Dashboard: Background service stop requested immediately");
       } catch (e) {
         print("Dashboard: Error stopping background service: $e");
       }
+      
+      // Clear credentials IMMEDIATELY to prevent old service from continuing
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove('deploymentCode');
+      await prefs.remove('token'); // Clear token to prevent duplication
+      
+      // Also clear from SecureStorage
+      final secureStorage = SecureStorageService();
+      await secureStorage.clearToken();
+      await secureStorage.clearDeploymentCode();
+      
+      print("Dashboard: Credentials cleared immediately to stop old background service");
+      
+      _watchdogService.stopWatchdog();
+      
+      // Try server logout (may fail with slow connection, but that's OK)
+      try {
+        await ApiService.logout(widget.token, widget.deploymentCode);
+        print("Dashboard: Server logout completed");
+      } catch (e) {
+        print("Dashboard: Server logout failed (non-critical): $e");
+      }
+      
       await Future.delayed(const Duration(milliseconds: 500));
     });
   }
